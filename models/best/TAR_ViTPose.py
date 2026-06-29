@@ -72,7 +72,10 @@ class TAR_ViTPose(nn.Module):
         
         self.device = device
 
-        self.model = init_model(cfg.MODEL.CONFIG_FILE, cfg.MODEL.CHECKPOINT_FILE, device=device)
+        checkpoint = cfg.MODEL.CHECKPOINT_FILE
+        if not checkpoint:
+            checkpoint = None
+        self.model = init_model(cfg.MODEL.CONFIG_FILE, checkpoint, device=device)
         self.backbone = self.model.backbone
         
         self.heatmap_head = nn.Sequential(

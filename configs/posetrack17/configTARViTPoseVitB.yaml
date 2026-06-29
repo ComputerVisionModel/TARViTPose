@@ -27,7 +27,7 @@ LOSS:
   
 MODEL: 
   METHOD: 'tarvitpose'
-  CHECKPOINT_FILE: './checkpoints/pretrain/pretrain_model_b.pth'
+  CHECKPOINT_FILE: './checkpoints/pretrain_model_b.pth'
   CONFIG_FILE: './models/vitpose/td-hm_ViTPose-base_8xb64-210e_coco-256x192.py'
   FREEZE_HRNET_WEIGHTS: false
   EVALUATE: true
@@ -50,6 +50,8 @@ MODEL:
   #  - 64
   SIGMA: 3
   USE_RECTIFIER: true
+  USE_FEATURE_FUSION: false
+  USE_MASK: false
   MASK_THRESHOLD: 0.2
   NUM_LAYERS: 6
 

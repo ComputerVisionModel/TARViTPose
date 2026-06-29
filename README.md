@@ -63,6 +63,74 @@ python inference.py -c ../configs/posetrack17/tarvitpose.yaml -w /path/to/weight
 
 ```
 
+### Batch Video Inference (nested recording folders)
+
+For datasets laid out like `aligment_recorded_data` or `raw_video_test`:
+
+```
+<parent_dir>/
+  <session>/              # level 1, e.g. 20260518_1
+    <recording>/          # level 2, e.g. 20260511_192008
+      cam0_*.mp4
+      cam1_*.mp4
+```
+
+Only `*.mp4` files **directly inside** the level-2 `<recording>/` folder are considered.
+Files in deeper subfolders, fisheye videos, and other names are ignored unless matched by `--patterns`.
+
+Outputs are written **next to each input video**:
+
+- `<stem>_pose.mp4` — annotated video (H.264, playable in Cursor)
+- `<stem>_pose.json` — COCO-format keypoints
+
+**Example — `raw_video_test` (cam0 / cam1, one subdir level):**
+
+```bash
+cd tools
+python batch_inference.py \
+  -d /nas/3D头环/raw_video_test \
+  --subdir-depth 1 \
+  --patterns "cam0_*.mp4,cam1_*.mp4" \
+  -c ../configs/posetrack17/configTARViTPoseVitH.yaml \
+  -w ../checkpoints/tarvitpose_h_17.pt \
+  --frame_batch_size 16 --time --skip-existing
+```
+
+**Example — `aligment_recorded_data` (aligned stereo cams, two subdir levels):**
+
+```bash
+cd tools
+python batch_inference.py \
+  -d /nas/3D头环/aligment_recorded_data \
+  --patterns "aligned_cam0_*.mp4,aligned_cam1_*.mp4" \
+  --include-sessions 20260518_1,20260519_1 \
+  -c ../configs/posetrack17/configTARViTPoseVitH.yaml \
+  -w ../checkpoints/tarvitpose_h_17.pt \
+  --frame_batch_size 16 --skip-existing --time
+```
+
+**Useful flags:**
+
+| Flag | Description |
+|------|-------------|
+| `-d / --parent-dir` | Parent directory (repeatable for multiple roots) |
+| `--patterns` | Comma-separated globs on basename (default: `cam0_*.mp4,cam1_*.mp4`) |
+| `--subdir-depth` | `1` or `2` — how many folder levels under parent (default: `2`) |
+| `--include-sessions` | Only process listed level-1 session folder names |
+| `--skip-existing` | Skip if `<stem>_pose.mp4` already exists |
+| `--dry-run` | List matched videos without running inference |
+| `--limit N` | Process at most N videos (for testing) |
+| `--output-suffix` | Output suffix (default: `_pose`) |
+
+All `inference.py` performance options (`--frame_batch_size`, `--prefetch_frames`, `--no-pipeline`, etc.) are also supported. The model is loaded **once** and reused for every video in the batch.
+
+**Dry-run (preview matches):**
+
+```bash
+python batch_inference.py -d /nas/3D头环/aligment_recorded_data \
+  --patterns "aligned_cam0_*.mp4,aligned_cam1_*.mp4" --dry-run
+```
+
 ## Citations
 
 If you find our paper useful in your research, please consider citing:

@@ -7,6 +7,13 @@ Poseidon multi-frame inference
 import argparse
 import os
 import random
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from queue import Empty, Queue
 
 import cv2
 import numpy as np
@@ -15,8 +22,13 @@ import yaml
 from torchvision import transforms
 from ultralytics import YOLO
 import json
+import sys
+path = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PROJECT_ROOT = path
+DEFAULT_YOLO_WEIGHTS = os.path.join(PROJECT_ROOT, "yolo_weights", "yolo11x.pt")
+print(path)
+sys.path.insert(0, path)
 from models import TAR_ViTPose
-
 
 # ─────────────────────── Utility ───────────────────────
 USED_KP_IDX = [0, 1, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
@@ -101,7 +113,31 @@ def parse_args():
     p.add_argument("--coco_json", default="sample/predictions.json",
                help="file to store COCO-format results")
     p.add_argument("-g", "--gpu", type=int, default=0, help="CUDA device index")
+    p.add_argument("--num_workers", type=int, default=0,
+                   help="worker processes for crop preprocessing (use >0 only for multi-person videos)")
+    p.add_argument("--batch_size", type=int, default=8,
+                   help="max persons per model forward pass")
+    p.add_argument("--max_persons", type=int, default=1,
+                   help="max persons to track per frame (by detection confidence)")
+    p.add_argument("--frame_batch_size", type=int, default=8,
+                   help="number of temporal windows per model forward pass")
+    p.add_argument("--prefetch_frames", type=int, default=64,
+                   help="background-read frames ahead to overlap decode with GPU")
+    p.add_argument("--no-pipeline", action="store_true",
+                   help="disable CPU/GPU pipeline overlap")
+    p.add_argument("--time", action="store_true",
+                   help="print execution time breakdown")
     return p.parse_args()
+
+
+def format_duration(seconds: float) -> str:
+    if seconds < 60:
+        return f"{seconds:.2f}s"
+    minutes, sec = divmod(seconds, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{int(hours)}h{int(minutes)}m{sec:.1f}s"
+    return f"{int(minutes)}m{sec:.1f}s"
 
 
 # ─────────────────────── Config ───────────────────────
@@ -134,6 +170,10 @@ def load_cfg(path: str):
 
 
 # ─────────────────────── Video IO ───────────────────────
+def _needs_browser_compatible_mp4(path: str) -> bool:
+    return os.path.splitext(path)[1].lower() in {".mp4", ".m4v"}
+
+
 def make_writer(path: str, fps: float, size: tuple[int, int], is_color=True):
     """Return a cv2.VideoWriter whose codec matches the container."""
     ext = os.path.splitext(path)[1].lower()
@@ -155,113 +195,531 @@ def make_writer(path: str, fps: float, size: tuple[int, int], is_color=True):
     return writer
 
 
-def preprocess_frame(frame, size):
-    frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    frame = cv2.resize(frame, size)
-    tfm = transforms.Compose([
+def finalize_video_for_playback(src_path: str, dst_path: str) -> None:
+    """Re-encode OpenCV output to H.264 MP4 for Cursor/VS Code/browser playback."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        print("⚠ ffmpeg not found; keeping OpenCV-encoded file (may not play in Cursor).")
+        if src_path != dst_path:
+            shutil.move(src_path, dst_path)
+        return
+
+    cmd = [
+        ffmpeg, "-y",
+        "-i", src_path,
+        "-c:v", "libx264",
+        "-preset", "fast",
+        "-crf", "23",
+        "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart",
+        "-an",
+        dst_path,
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"ffmpeg re-encode failed:\n{result.stderr.strip()}"
+        )
+    if src_path != dst_path and os.path.exists(src_path):
+        os.remove(src_path)
+
+
+def _make_preprocess_transform():
+    return transforms.Compose([
         transforms.ToTensor(),
         transforms.Normalize(mean=[0.485, 0.456, 0.406],
                              std=[0.229, 0.224, 0.225])
     ])
+
+
+_PREPROCESS_IMAGE_SIZE = None
+_PREPROCESS_TFM = None
+
+
+def _init_preprocess_worker(image_size):
+    global _PREPROCESS_IMAGE_SIZE, _PREPROCESS_TFM
+    _PREPROCESS_IMAGE_SIZE = image_size
+    _PREPROCESS_TFM = _make_preprocess_transform()
+
+
+def _preprocess_bgr_crop(crop_bgr: np.ndarray) -> torch.Tensor:
+    frame = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
+    frame = cv2.resize(frame, _PREPROCESS_IMAGE_SIZE)
+    return _PREPROCESS_TFM(frame)
+
+
+def _preprocess_crops_task(raw_crops: list[np.ndarray]) -> torch.Tensor:
+    return torch.stack([_preprocess_bgr_crop(crop) for crop in raw_crops])
+
+
+def preprocess_frame(frame, size):
+    tfm = _make_preprocess_transform()
+    frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    frame = cv2.resize(frame, size)
     return tfm(frame)
 
 
+def preprocess_persons_parallel(
+    raw_crop_lists: list[list[np.ndarray]],
+    image_size: tuple[int, int],
+    num_workers: int,
+    executor: ProcessPoolExecutor | None = None,
+) -> list[torch.Tensor]:
+    """Preprocess per-person frame crops; identical ops to sequential preprocess_frame."""
+    if not raw_crop_lists:
+        return []
+
+    if num_workers <= 0 or len(raw_crop_lists) == 1:
+        tfm = _make_preprocess_transform()
+        results = []
+        for raw_crops in raw_crop_lists:
+            tensors = []
+            for crop in raw_crops:
+                frame = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+                frame = cv2.resize(frame, image_size)
+                tensors.append(tfm(frame))
+            results.append(torch.stack(tensors))
+        return results
+
+    if executor is None:
+        with ProcessPoolExecutor(
+            max_workers=num_workers,
+            initializer=_init_preprocess_worker,
+            initargs=(image_size,),
+        ) as pool:
+            return list(pool.map(_preprocess_crops_task, raw_crop_lists))
+
+    return list(executor.map(_preprocess_crops_task, raw_crop_lists))
+
+
 def extract_kps(heatmaps, h_crop, w_crop):
+    return extract_kps_batch(heatmaps, [(h_crop, w_crop)])[0]
+
+
+def extract_kps_batch(
+    heatmaps: torch.Tensor,
+    crop_sizes: list[tuple[int, int]],
+) -> list[np.ndarray]:
+    """Extract keypoints for each batch item from heatmaps (B, J, H, W)."""
     _, _, H, W = heatmaps.shape
-    hm = heatmaps[0, USED_KP_IDX].view(len(USED_KP_IDX), -1)
-    maxv, idx = hm.max(dim=1)
-    ys = (idx // W).float() * (h_crop / H)
-    xs = (idx % W).float() * (w_crop / W)
-    return torch.stack([xs, ys], dim=1).cpu().numpy()
+    hm = heatmaps[:, USED_KP_IDX].reshape(len(crop_sizes), len(USED_KP_IDX), -1)
+    results = []
+    for b, (h_crop, w_crop) in enumerate(crop_sizes):
+        maxv, idx = hm[b].max(dim=1)
+        ys = (idx // W).float() * (h_crop / H)
+        xs = (idx % W).float() * (w_crop / W)
+        results.append(torch.stack([xs, ys], dim=1).cpu().numpy())
+    return results
+
+
+def build_person_specs(dets, cfg, W_img, H_img, max_persons=None):
+    specs = []
+    for box in dets.boxes:
+        x1, y1, x2, y2 = box.xyxy[0].cpu().numpy()
+        cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+        w = (x2 - x1) * cfg.DATASET.BBOX_ENLARGE_FACTOR
+        h = (y2 - y1) * cfg.DATASET.BBOX_ENLARGE_FACTOR
+
+        x1c = int(max(cx - w / 2, 0))
+        y1c = int(max(cy - h / 2, 0))
+        x2c = int(min(cx + w / 2, W_img))
+        y2c = int(min(cy + h / 2, H_img))
+        w_crop, h_crop = x2c - x1c, y2c - y1c
+        if w_crop <= 0 or h_crop <= 0:
+            continue
+
+        specs.append({
+            "x1c": x1c,
+            "y1c": y1c,
+            "w_crop": w_crop,
+            "h_crop": h_crop,
+            "conf": float(box.conf[0].cpu().numpy()),
+        })
+
+    if max_persons is not None and len(specs) > max_persons:
+        specs.sort(key=lambda s: s["conf"], reverse=True)
+        specs = specs[:max_persons]
+    return specs
+
+
+def infer_pose_batch(
+    model,
+    person_tensors: list[torch.Tensor],
+    crop_sizes: list[tuple[int, int]],
+    device,
+    batch_size: int,
+) -> list[np.ndarray]:
+    if not person_tensors:
+        return []
+
+    use_cuda = isinstance(device, str) and device.startswith("cuda")
+    all_kps: list[np.ndarray] = []
+    for start in range(0, len(person_tensors), batch_size):
+        chunk_tensors = person_tensors[start:start + batch_size]
+        chunk_sizes = crop_sizes[start:start + batch_size]
+        inp = torch.stack(chunk_tensors)
+        if use_cuda:
+            inp = inp.pin_memory()
+        inp = inp.to(device, non_blocking=use_cuda)
+        with torch.no_grad():
+            heatmaps = model(inp)
+        all_kps.extend(extract_kps_batch(heatmaps, chunk_sizes))
+    return all_kps
+
+
+class VideoPrefetcher:
+    """Decode video frames on a background thread."""
+
+    def __init__(self, video_path: str, prefetch: int):
+        self._queue: Queue = Queue(maxsize=max(prefetch, 1))
+        self._eof = threading.Event()
+        self._error: Exception | None = None
+        self._thread = threading.Thread(
+            target=self._reader, args=(video_path,), daemon=True
+        )
+        self._thread.start()
+
+    def _reader(self, video_path: str):
+        cap = cv2.VideoCapture(video_path)
+        try:
+            if not cap.isOpened():
+                raise RuntimeError(f"Could not open input video {video_path!r}")
+            while True:
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                self._queue.put(frame)
+        except Exception as exc:
+            self._error = exc
+        finally:
+            cap.release()
+            self._eof.set()
+
+    def read(self):
+        if self._error is not None:
+            raise self._error
+        if self._eof.is_set() and self._queue.empty():
+            return False, None
+        try:
+            frame = self._queue.get(timeout=0.1)
+            return True, frame
+        except Empty:
+            if self._error is not None:
+                raise self._error
+            if self._eof.is_set():
+                return False, None
+            return self.read()
+
+    @property
+    def eof(self) -> bool:
+        return self._eof.is_set() and self._queue.empty() and self._error is None
+
+
+def max_processable_windows(buf_len: int, window: int, step: int) -> int:
+    if buf_len < window * step:
+        return 0
+    return (buf_len - window * step) // step + 1
+
+
+def extract_window(buf, win_idx: int, window: int, step: int):
+    start = win_idx * step
+    sampled = buf[start:start + window * step:step]
+    center = sampled[len(sampled) // 2].copy()
+    return sampled, center
+
+
+def prepare_windows_batch(
+    windows,
+    detector,
+    cfg,
+    args,
+    preprocess_pool,
+    W_img,
+    H_img,
+):
+    """CPU/GPU detect + CPU preprocess; no pose model forward yet."""
+    centers = [center for _, center in windows]
+    dets_list = detector.predict(centers, verbose=False, classes=0)
+    if not isinstance(dets_list, list):
+        dets_list = [dets_list]
+
+    window_jobs = []
+    for (sampled, center), dets in zip(windows, dets_list):
+        person_specs = build_person_specs(
+            dets, cfg, W_img, H_img, max_persons=args.max_persons
+        )
+        raw_crop_lists = []
+        crop_sizes = []
+        for spec in person_specs:
+            raw_crop_lists.append([
+                f[spec["y1c"]:spec["y1c"] + spec["h_crop"],
+                     spec["x1c"]:spec["x1c"] + spec["w_crop"]].copy()
+                for f in sampled
+            ])
+            crop_sizes.append((spec["h_crop"], spec["w_crop"]))
+        window_jobs.append({
+            "center": center,
+            "person_specs": person_specs,
+            "raw_crop_lists": raw_crop_lists,
+            "crop_sizes": crop_sizes,
+        })
+
+    flat_raw = []
+    flat_sizes = []
+    flat_map = []
+    for win_idx, job in enumerate(window_jobs):
+        for person_idx, raw_crops in enumerate(job["raw_crop_lists"]):
+            flat_raw.append(raw_crops)
+            flat_sizes.append(job["crop_sizes"][person_idx])
+            flat_map.append((win_idx, person_idx))
+
+    person_tensors = []
+    if flat_raw:
+        if (
+            preprocess_pool is None
+            and args.num_workers > 0
+            and len(flat_raw) > 1
+        ):
+            preprocess_pool = ProcessPoolExecutor(
+                max_workers=args.num_workers,
+                initializer=_init_preprocess_worker,
+                initargs=(cfg.MODEL.IMAGE_SIZE,),
+            )
+        person_tensors = preprocess_persons_parallel(
+            flat_raw,
+            cfg.MODEL.IMAGE_SIZE,
+            args.num_workers,
+            executor=preprocess_pool,
+        )
+
+    return {
+        "window_jobs": window_jobs,
+        "flat_map": flat_map,
+        "person_tensors": person_tensors,
+        "flat_sizes": flat_sizes,
+        "preprocess_pool": preprocess_pool,
+    }
+
+
+def execute_windows_batch(
+    prepared,
+    model,
+    device,
+    args,
+    annotations,
+    image_id,
+    ann_id,
+    out,
+):
+    """GPU pose inference + draw/write for one prepared batch."""
+    window_jobs = prepared["window_jobs"]
+    flat_map = prepared["flat_map"]
+    person_tensors = prepared["person_tensors"]
+    flat_sizes = prepared["flat_sizes"]
+
+    if person_tensors:
+        all_kps = infer_pose_batch(
+            model, person_tensors, flat_sizes, device, args.batch_size
+        )
+        for (win_idx, person_idx), kps in zip(flat_map, all_kps):
+            job = window_jobs[win_idx]
+            center = job["center"]
+            spec = job["person_specs"][person_idx]
+            x1c, y1c = spec["x1c"], spec["y1c"]
+            w_crop, h_crop = spec["w_crop"], spec["h_crop"]
+
+            for pair in USED_SKELETON_PAIRS:
+                p1, p2, color = pair
+                px1, py1 = kps[p1]
+                px2, py2 = kps[p2]
+                cv2.line(center, (int(px1) + x1c, int(py1) + y1c),
+                         (int(px2) + x1c, int(py2) + y1c), color, 3)
+
+            annotations.append({
+                "id": ann_id,
+                "image_id": image_id + win_idx,
+                "category_id": 1,
+                "keypoints": to_coco(kps),
+                "num_keypoints": 17,
+                "bbox": [float(x1c), float(y1c), float(w_crop), float(h_crop)],
+                "area": float(w_crop * h_crop),
+                "iscrowd": 0,
+            })
+            ann_id += 1
+
+    for job in window_jobs:
+        center = job["center"]
+        out.write(center)
+        image_id += 1
+
+    return ann_id, image_id
+
+
+def process_windows_batch(
+    windows,
+    model,
+    detector,
+    cfg,
+    args,
+    device,
+    preprocess_pool,
+    W_img,
+    H_img,
+    annotations,
+    image_id,
+    ann_id,
+    out,
+):
+    """Run detection + pose on multiple temporal windows; results match sequential processing."""
+    prepared = prepare_windows_batch(
+        windows, detector, cfg, args, preprocess_pool, W_img, H_img
+    )
+    preprocess_pool = prepared["preprocess_pool"]
+    ann_id, image_id = execute_windows_batch(
+        prepared, model, device, args, annotations, image_id, ann_id, out
+    )
+    for job in prepared["window_jobs"]:
+        center = job["center"]
+        assert center.shape[0] == H_img and center.shape[1] == W_img
+    return ann_id, image_id, preprocess_pool
+
+
+def resolve_device(gpu: int = 0) -> str:
+    if torch.backends.mps.is_available():
+        return "mps"
+    if torch.cuda.is_available() and gpu >= 0:
+        torch.backends.cudnn.benchmark = True
+        return f"cuda:{gpu}"
+    return "cpu"
+
+
+def load_pose_models(
+    cfg,
+    weights: str,
+    device: str,
+    yolo_weights: str | None = None,
+):
+    model = TAR_ViTPose(cfg, phase="test", device=device)
+    ckpt = torch.load(weights, map_location=device)
+    model.load_state_dict(ckpt["model_state_dict"])
+    model.to(device).eval()
+    yolo_path = yolo_weights or DEFAULT_YOLO_WEIGHTS
+    detector = YOLO(yolo_path)
+    return model, detector
 
 
 # ─────────────────────── Main loop ───────────────────────
+def _collect_windows_batch(buf, eof, reader, args):
+    while (
+        not eof
+        and max_processable_windows(len(buf), args.window, args.step)
+        < args.frame_batch_size
+    ):
+        ok, frame = reader.read()
+        if not ok:
+            eof = True
+            break
+        buf.append(frame)
+
+    n_avail = max_processable_windows(len(buf), args.window, args.step)
+    if n_avail == 0:
+        return buf, eof, None, 0
+
+    n_batch = min(args.frame_batch_size, n_avail)
+    windows = [
+        extract_window(buf, i, args.window, args.step)
+        for i in range(n_batch)
+    ]
+    return buf, eof, windows, n_batch
+
+
 def process_video(model, detector, device, cfg, args):
-    cap = cv2.VideoCapture(args.video_in)
-    if not cap.isOpened():
+    image_id = 0
+    reencode_elapsed = 0.0
+    reader = VideoPrefetcher(args.video_in, args.prefetch_frames)
+    cap_probe = cv2.VideoCapture(args.video_in)
+    if not cap_probe.isOpened():
         raise RuntimeError(f"Could not open input video {args.video_in!r}")
 
+    fps = 30.0
+    raw_out = args.video_out
     try:
-        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-        W_img = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        H_img = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        fps = cap_probe.get(cv2.CAP_PROP_FPS) or fps
+        W_img = int(cap_probe.get(cv2.CAP_PROP_FRAME_WIDTH))
+        H_img = int(cap_probe.get(cv2.CAP_PROP_FRAME_HEIGHT))
         if W_img == 0 or H_img == 0:
             raise RuntimeError("Failed to read frame dimensions from input video")
+    finally:
+        cap_probe.release()
 
-        out = make_writer(args.video_out, fps, (W_img, H_img))
+    try:
+        final_out = args.video_out
+        if _needs_browser_compatible_mp4(final_out):
+            fd, raw_out = tempfile.mkstemp(suffix=".mp4", prefix="tarvitpose_")
+            os.close(fd)
+        else:
+            raw_out = final_out
 
-        annotations = []       
+        out = make_writer(raw_out, fps, (W_img, H_img))
+
+        annotations = []
         image_id = 0
-        ann_id   = 0
+        ann_id = 0
         buf: list[np.ndarray] = []
-        while True:
-            ok, frame = cap.read()
-            if not ok:
-                break
-            buf.append(frame)
+        preprocess_pool = None
+        eof = False
+        prepare_executor = ThreadPoolExecutor(max_workers=1) if not args.no_pipeline else None
 
-            if len(buf) < args.window * args.step:
-                continue
+        try:
+            buf, eof, windows, n_batch = _collect_windows_batch(
+                buf, eof, reader, args
+            )
+            pending_prepare = None
 
-            sampled = buf[::args.step]
-            center = sampled[len(sampled) // 2].copy()
+            while windows is not None:
+                if not args.no_pipeline and prepare_executor is not None:
+                    if pending_prepare is not None:
+                        prepared = pending_prepare.result()
+                    else:
+                        prepared = prepare_windows_batch(
+                            windows, detector, cfg, args,
+                            preprocess_pool, W_img, H_img,
+                        )
+                    preprocess_pool = prepared["preprocess_pool"]
 
-            # ── Human detection on the centre frame ──
-            dets = detector.predict(center, verbose=False, classes=0)[0]
-            for box in dets.boxes:
-                x1, y1, x2, y2 = box.xyxy[0].cpu().numpy()
-                cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
-                w = (x2 - x1) * cfg.DATASET.BBOX_ENLARGE_FACTOR
-                h = (y2 - y1) * cfg.DATASET.BBOX_ENLARGE_FACTOR
+                    buf = buf[n_batch * args.step:]
+                    buf, eof, windows, n_batch = _collect_windows_batch(
+                        buf, eof, reader, args
+                    )
+                    if windows is not None:
+                        pending_prepare = prepare_executor.submit(
+                            prepare_windows_batch,
+                            windows, detector, cfg, args,
+                            preprocess_pool, W_img, H_img,
+                        )
+                    else:
+                        pending_prepare = None
 
-                x1c, y1c = int(max(cx - w / 2, 0)), int(max(cy - h / 2, 0))
-                x2c, y2c = int(min(cx + w / 2, W_img)), int(min(cy + h / 2, H_img))
-                w_crop, h_crop = x2c - x1c, y2c - y1c
+                    ann_id, image_id = execute_windows_batch(
+                        prepared, model, device, args,
+                        annotations, image_id, ann_id, out,
+                    )
+                else:
+                    ann_id, image_id, preprocess_pool = process_windows_batch(
+                        windows, model, detector, cfg, args, device,
+                        preprocess_pool, W_img, H_img,
+                        annotations, image_id, ann_id, out,
+                    )
+                    buf = buf[n_batch * args.step:]
+                    buf, eof, windows, n_batch = _collect_windows_batch(
+                        buf, eof, reader, args
+                    )
 
-                crops = [
-                    preprocess_frame(f[y1c:y2c, x1c:x2c], cfg.MODEL.IMAGE_SIZE)
-                    for f in sampled
-                ]
-                inp = torch.stack(crops).unsqueeze(0).to(device)
-
-                with torch.no_grad():
-                    hm = model(inp)
-                    
-                kps = extract_kps(hm, h_crop, w_crop)
-
-                # for i, (px, py) in enumerate(kps):
-                #     color = USED_KP_COLORS[i]
-                #     cv2.circle(center, (int(px) + x1c, int(py) + y1c), 2, color, -1)
-                for pair in USED_SKELETON_PAIRS:
-                    p1, p2, color = pair
-                    x1, y1 = kps[p1]
-                    x2, y2 = kps[p2]
-                    cv2.line(center, (int(x1) + x1c, int(y1) + y1c),
-                             (int(x2) + x1c, int(y2) + y1c), color, 3)
-                
-                # update json annotations
-                coco_keypoints = to_coco(kps)
-                # bbox = [x1, y1, width, height] as required by COCO
-                bbox = [float(x1c), float(y1c), float(w_crop), float(h_crop)]
-
-                annotations.append({
-                    "id": ann_id,
-                    "image_id": image_id,
-                    "category_id": 1,           # person
-                    "keypoints": coco_keypoints,
-                    "num_keypoints": 17,
-                    "bbox": bbox,
-                    "area": float(w_crop*h_crop),
-                    "iscrowd": 0
-                })
-                ann_id += 1
-
-            # ── ensure frame size is still what we promised ──
-            assert center.shape[0] == H_img and center.shape[1] == W_img
-
-            out.write(center)
-            image_id += 1
-            buf = buf[args.step:]
+        finally:
+            if prepare_executor is not None:
+                prepare_executor.shutdown(wait=False)
+            if preprocess_pool is not None:
+                preprocess_pool.shutdown()
 
         coco_dict = {
             "info": {"description": "Poseidon predictions"},
@@ -289,16 +747,28 @@ def process_video(model, detector, device, cfg, args):
         print(f"✔ COCO file saved to {args.coco_json}")
         
     finally:
-        cap.release()
         if 'out' in locals():
             out.release()
-        cv2.destroyAllWindows()
+            if _needs_browser_compatible_mp4(args.video_out) and raw_out != args.video_out:
+                print("→ Re-encoding video to H.264 for Cursor playback …")
+                t_reencode = time.perf_counter()
+                finalize_video_for_playback(raw_out, args.video_out)
+                reencode_elapsed = time.perf_counter() - t_reencode
+            else:
+                reencode_elapsed = 0.0
+        # cv2.destroyAllWindows()
 
     print(f"✔ Finished writing annotated video to “{args.video_out}”")
+    return {
+        "frames": image_id,
+        "reencode_seconds": reencode_elapsed,
+    }
     
 # ─────────────────────── Entrypoint ───────────────────────
 def main():
     args = parse_args()
+    total_start = time.perf_counter()
+
     cfg = load_cfg(args.config)
     set_seed(cfg.SEED)
     
@@ -306,24 +776,35 @@ def main():
     os.makedirs(os.path.dirname(args.video_out), exist_ok=True)
     os.makedirs(os.path.dirname(args.coco_json), exist_ok=True)
 
-    if torch.backends.mps.is_available():
-        device = "mps"
-    elif torch.cuda.is_available() and args.gpu >= 0:
-        device = f"cuda:{args.gpu}"
-    else:
-        device = "cpu"
-
-    # device = torch.device(f"cuda:{args.gpu}" if torch.cuda.is_available() else "cpu")
+    device = resolve_device(args.gpu)
     print("→ Using device:", device)
+    if not args.no_pipeline:
+        print("→ Pipeline overlap: on (prefetch + async batch prep)")
+    print(f"→ frame_batch_size={args.frame_batch_size}, prefetch_frames={args.prefetch_frames}")
     
-    model = TAR_ViTPose(cfg, phase='test', device=device)
-    ckpt = torch.load(args.weights, map_location=device)
-    model.load_state_dict(ckpt["model_state_dict"])
-    model.to(device).eval()
+    t_load = time.perf_counter()
+    model, detector = load_pose_models(cfg, args.weights, device)
+    load_seconds = time.perf_counter() - t_load
 
-    detector = YOLO("yolo11x.pt")  # or your own weights
-    process_video(model, detector, device, cfg, args)
+    t_infer = time.perf_counter()
+    stats = process_video(model, detector, device, cfg, args)
+    infer_seconds = time.perf_counter() - t_infer
+    total_seconds = time.perf_counter() - total_start
+
+    frames = stats.get("frames", 0)
+    reencode_seconds = stats.get("reencode_seconds", 0.0)
+    fps = frames / infer_seconds if infer_seconds > 0 and frames > 0 else 0.0
+
     print("✓ Done!")
+    print(f"⏱  Total: {format_duration(total_seconds)}")
+    if args.time:
+        print(f"   Model load : {load_seconds:.2f}s")
+        print(f"   Inference  : {infer_seconds:.2f}s ({frames} frames, {fps:.2f} fps)")
+        if reencode_seconds > 0:
+            print(f"   Re-encode  : {reencode_seconds:.2f}s")
+        other = total_seconds - load_seconds - infer_seconds - reencode_seconds
+        if other > 0.05:
+            print(f"   Other      : {other:.2f}s")
     
     
 if __name__ == "__main__":

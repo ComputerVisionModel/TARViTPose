@@ -78,10 +78,10 @@ For datasets laid out like `aligment_recorded_data` or `raw_video_test`:
 Only `*.mp4` files **directly inside** the level-2 `<recording>/` folder are considered.
 Files in deeper subfolders, fisheye videos, and other names are ignored unless matched by `--patterns`.
 
-Outputs are written **next to each input video**:
+Outputs are written under each input video's directory:
 
-- `<stem>_pose.mp4` — annotated video (H.264, playable in Cursor)
-- `<stem>_pose.json` — COCO-format keypoints
+- `pose_video/<stem>_pose.mp4` — annotated video (H.264, playable in Cursor)
+- `<stem>_pose.json` — COCO-format keypoints (same folder as the source `.mp4`)
 
 **Example — `raw_video_test` (cam0 / cam1, one subdir level):**
 
@@ -117,18 +117,38 @@ python batch_inference.py \
 | `--patterns` | Comma-separated globs on basename (default: `cam0_*.mp4,cam1_*.mp4`) |
 | `--subdir-depth` | `1` or `2` — how many folder levels under parent (default: `2`) |
 | `--include-sessions` | Only process listed level-1 session folder names |
-| `--skip-existing` | Skip if `<stem>_pose.mp4` already exists |
+| `--skip-existing` | Skip if `pose_video/<stem>_pose.mp4` already exists |
 | `--dry-run` | List matched videos without running inference |
 | `--limit N` | Process at most N videos (for testing) |
 | `--output-suffix` | Output suffix (default: `_pose`) |
+| `-g / --gpu` | Single CUDA device index (default: `0`; used when `--gpus` is not set) |
+| `--gpus` | Comma-separated CUDA indices for multi-GPU parallel inference (videos assigned round-robin; overrides `--gpu`) |
 
-All `inference.py` performance options (`--frame_batch_size`, `--prefetch_frames`, `--no-pipeline`, etc.) are also supported. The model is loaded **once** and reused for every video in the batch.
+All `inference.py` performance options (`--frame_batch_size`, `--prefetch_frames`, `--no-pipeline`, etc.) are also supported.
 
-**Dry-run (preview matches):**
+- **Single GPU:** the model is loaded **once** and reused for every video in the batch.
+- **Multi GPU (`--gpus`):** one worker process per GPU; each GPU loads its own model and processes its assigned videos in parallel. Videos are assigned round-robin (video 0 → GPU 0, video 1 → GPU 1, …).
+
+**Multi-GPU example (3 cards, round-robin):**
+
+```bash
+cd tools
+python batch_inference.py \
+  -d /nas/3D头环/aligment_recorded_data \
+  --patterns "aligned_cam0_*.mp4,aligned_cam1_*.mp4" \
+  --include-sessions 20260518_1,20260519_1 \
+  -c ../configs/posetrack17/configTARViTPoseVitH.yaml \
+  -w ../checkpoints/tarvitpose_h_17.pt \
+  --gpus 0,1,2 \
+  --frame_batch_size 16 --skip-existing --time
+```
+
+**Dry-run (preview matches and GPU assignment):**
 
 ```bash
 python batch_inference.py -d /nas/3D头环/aligment_recorded_data \
-  --patterns "aligned_cam0_*.mp4,aligned_cam1_*.mp4" --dry-run
+  --patterns "aligned_cam0_*.mp4,aligned_cam1_*.mp4" \
+  --gpus 0,1,2 --dry-run
 ```
 
 ## Citations

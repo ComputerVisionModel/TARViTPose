@@ -5,6 +5,9 @@ Poseidon multi-frame inference
 ------------------------------
 """
 import argparse
+import fcntl
+import gc
+import multiprocessing as mp
 import os
 import random
 import shutil
@@ -99,6 +102,30 @@ def set_seed(seed: int = 42):
     random.seed(seed)
 
 
+def default_load_workers() -> int:
+    """CPU preprocess worker count for background crop loading."""
+    ncpu = os.cpu_count() or 4
+    return max(2, min(8, ncpu // 2))
+
+
+def resolve_num_workers(args) -> int:
+    nw = getattr(args, "num_workers", None)
+    if nw is None:
+        return default_load_workers()
+    return max(0, int(nw))
+
+
+def make_preprocess_pool(num_workers: int, image_size: tuple[int, int]):
+    if num_workers <= 0:
+        return None
+    return ProcessPoolExecutor(
+        max_workers=num_workers,
+        mp_context=mp.get_context("spawn"),
+        initializer=_init_preprocess_worker,
+        initargs=(image_size,),
+    )
+
+
 def parse_args():
     p = argparse.ArgumentParser("Poseidon multi-frame inference")
     p.add_argument("-c", "--config", required=True, help="path to YAML config")
@@ -113,8 +140,9 @@ def parse_args():
     p.add_argument("--coco_json", default="sample/predictions.json",
                help="file to store COCO-format results")
     p.add_argument("-g", "--gpu", type=int, default=0, help="CUDA device index")
-    p.add_argument("--num_workers", type=int, default=0,
-                   help="worker processes for crop preprocessing (use >0 only for multi-person videos)")
+    p.add_argument("--num_workers", type=int, default=None,
+                   help="CPU worker processes for parallel crop preprocessing "
+                        f"(default: {default_load_workers()})")
     p.add_argument("--batch_size", type=int, default=8,
                    help="max persons per model forward pass")
     p.add_argument("--max_persons", type=int, default=1,
@@ -125,8 +153,14 @@ def parse_args():
                    help="background-read frames ahead to overlap decode with GPU")
     p.add_argument("--no-pipeline", action="store_true",
                    help="disable CPU/GPU pipeline overlap")
+    p.add_argument("--no-video", action="store_true",
+                   help="skip annotated video output; write COCO JSON only")
     p.add_argument("--time", action="store_true",
                    help="print execution time breakdown")
+    p.add_argument("--no-progress", action="store_true",
+                   help="disable per-video frame progress logging")
+    p.add_argument("--progress-interval", type=float, default=10.0,
+                   help="seconds between progress log lines (0 = every batch)")
     return p.parse_args()
 
 
@@ -138,6 +172,67 @@ def format_duration(seconds: float) -> str:
     if hours:
         return f"{int(hours)}h{int(minutes)}m{sec:.1f}s"
     return f"{int(minutes)}m{sec:.1f}s"
+
+
+def probe_video_frame_count(video_path: str) -> int:
+    """Best-effort total frame count for progress display."""
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        return 0
+    try:
+        n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        if n > 0:
+            return n
+        fps = cap.get(cv2.CAP_PROP_FPS) or 0.0
+        frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
+        if fps > 0 and frame_count > 0:
+            return int(frame_count)
+    finally:
+        cap.release()
+    return 0
+
+
+class VideoProgressLogger:
+    """Periodic frame progress for long video inference."""
+
+    def __init__(
+        self,
+        *,
+        enabled: bool,
+        interval_s: float,
+        prefix: str = "",
+        total_frames: int = 0,
+    ):
+        self.enabled = enabled
+        self.interval_s = max(0.0, interval_s)
+        self.prefix = prefix
+        self.total_frames = max(0, total_frames)
+        self._t0 = time.perf_counter()
+        self._last_log = self._t0
+
+    def update(self, done_frames: int, *, force: bool = False) -> None:
+        if not self.enabled or done_frames <= 0:
+            return
+        now = time.perf_counter()
+        due = (
+            force
+            or self.interval_s == 0.0
+            or (now - self._last_log) >= self.interval_s
+        )
+        if not due:
+            return
+        elapsed = now - self._t0
+        fps = done_frames / elapsed if elapsed > 0 else 0.0
+        if self.total_frames > 0:
+            pct = min(100.0, 100.0 * done_frames / self.total_frames)
+            msg = (
+                f"{self.prefix}进度 {done_frames}/{self.total_frames} "
+                f"({pct:.1f}%) | {fps:.1f} fps"
+            )
+        else:
+            msg = f"{self.prefix}进度 {done_frames} 帧 | {fps:.1f} fps"
+        print(msg, flush=True)
+        self._last_log = now
 
 
 # ─────────────────────── Config ───────────────────────
@@ -205,17 +300,32 @@ def finalize_video_for_playback(src_path: str, dst_path: str) -> None:
         return
 
     cmd = [
-        ffmpeg, "-y",
+        ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
         "-i", src_path,
         "-c:v", "libx264",
         "-preset", "fast",
         "-crf", "23",
         "-pix_fmt", "yuv420p",
         "-movflags", "+faststart",
+        "-threads", "2",
         "-an",
         dst_path,
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    lock_path = os.path.join(tempfile.gettempdir(), "tarvitpose_ffmpeg.lock")
+    lock_file = open(lock_path, "w")
+    try:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        result = subprocess.run(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=3600,
+        )
+    finally:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        lock_file.close()
+
     if result.returncode != 0:
         raise RuntimeError(
             f"ffmpeg re-encode failed:\n{result.stderr.strip()}"
@@ -269,7 +379,7 @@ def preprocess_persons_parallel(
     if not raw_crop_lists:
         return []
 
-    if num_workers <= 0 or len(raw_crop_lists) == 1:
+    if num_workers <= 0:
         tfm = _make_preprocess_transform()
         results = []
         for raw_crops in raw_crop_lists:
@@ -281,9 +391,19 @@ def preprocess_persons_parallel(
             results.append(torch.stack(tensors))
         return results
 
-    if executor is None:
-        with ProcessPoolExecutor(
+    if executor is not None:
+        return list(executor.map(_preprocess_crops_task, raw_crop_lists))
+
+    if len(raw_crop_lists) == 1:
+        tfm = _make_preprocess_transform()
+        return [torch.stack([
+            tfm(cv2.resize(cv2.cvtColor(c, cv2.COLOR_BGR2RGB), image_size))
+            for c in raw_crop_lists[0]
+        ])]
+
+    with ProcessPoolExecutor(
             max_workers=num_workers,
+            mp_context=mp.get_context("spawn"),
             initializer=_init_preprocess_worker,
             initargs=(image_size,),
         ) as pool:
@@ -436,10 +556,13 @@ def prepare_windows_batch(
     preprocess_pool,
     W_img,
     H_img,
+    device,
 ):
     """CPU/GPU detect + CPU preprocess; no pose model forward yet."""
     centers = [center for _, center in windows]
-    dets_list = detector.predict(centers, verbose=False, classes=0)
+    dets_list = detector.predict(
+        centers, verbose=False, classes=0, device=device,
+    )
     if not isinstance(dets_list, list):
         dets_list = [dets_list]
 
@@ -475,16 +598,6 @@ def prepare_windows_batch(
 
     person_tensors = []
     if flat_raw:
-        if (
-            preprocess_pool is None
-            and args.num_workers > 0
-            and len(flat_raw) > 1
-        ):
-            preprocess_pool = ProcessPoolExecutor(
-                max_workers=args.num_workers,
-                initializer=_init_preprocess_worker,
-                initargs=(cfg.MODEL.IMAGE_SIZE,),
-            )
         person_tensors = preprocess_persons_parallel(
             flat_raw,
             cfg.MODEL.IMAGE_SIZE,
@@ -528,12 +641,13 @@ def execute_windows_batch(
             x1c, y1c = spec["x1c"], spec["y1c"]
             w_crop, h_crop = spec["w_crop"], spec["h_crop"]
 
-            for pair in USED_SKELETON_PAIRS:
-                p1, p2, color = pair
-                px1, py1 = kps[p1]
-                px2, py2 = kps[p2]
-                cv2.line(center, (int(px1) + x1c, int(py1) + y1c),
-                         (int(px2) + x1c, int(py2) + y1c), color, 3)
+            if out is not None:
+                for pair in USED_SKELETON_PAIRS:
+                    p1, p2, color = pair
+                    px1, py1 = kps[p1]
+                    px2, py2 = kps[p2]
+                    cv2.line(center, (int(px1) + x1c, int(py1) + y1c),
+                             (int(px2) + x1c, int(py2) + y1c), color, 3)
 
             annotations.append({
                 "id": ann_id,
@@ -548,8 +662,8 @@ def execute_windows_batch(
             ann_id += 1
 
     for job in window_jobs:
-        center = job["center"]
-        out.write(center)
+        if out is not None:
+            out.write(job["center"])
         image_id += 1
 
     return ann_id, image_id
@@ -572,7 +686,7 @@ def process_windows_batch(
 ):
     """Run detection + pose on multiple temporal windows; results match sequential processing."""
     prepared = prepare_windows_batch(
-        windows, detector, cfg, args, preprocess_pool, W_img, H_img
+        windows, detector, cfg, args, preprocess_pool, W_img, H_img, device,
     )
     preprocess_pool = prepared["preprocess_pool"]
     ann_id, image_id = execute_windows_batch(
@@ -588,9 +702,37 @@ def resolve_device(gpu: int = 0) -> str:
     if torch.backends.mps.is_available():
         return "mps"
     if torch.cuda.is_available() and gpu >= 0:
+        torch.cuda.set_device(gpu)
         torch.backends.cudnn.benchmark = True
         return f"cuda:{gpu}"
     return "cpu"
+
+
+def cuda_device_index(device: str) -> int | None:
+    if isinstance(device, str) and device.startswith("cuda:"):
+        return int(device.split(":")[1])
+    return None
+
+
+def is_cuda_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return "cuda" in msg or "cudnn" in msg
+
+
+def safe_cuda_cleanup(device: str) -> None:
+    """Best-effort GPU cleanup; never raises (safe after CUDA errors)."""
+    dev_idx = cuda_device_index(device)
+    if dev_idx is None:
+        return
+    try:
+        torch.cuda.synchronize(dev_idx)
+    except Exception:
+        pass
+    try:
+        torch.cuda.empty_cache()
+    except Exception:
+        pass
+    gc.collect()
 
 
 def load_pose_models(
@@ -599,13 +741,31 @@ def load_pose_models(
     device: str,
     yolo_weights: str | None = None,
 ):
+    if isinstance(device, str) and device.startswith("cuda:"):
+        torch.cuda.set_device(int(device.split(":")[1]))
     model = TAR_ViTPose(cfg, phase="test", device=device)
     ckpt = torch.load(weights, map_location=device)
     model.load_state_dict(ckpt["model_state_dict"])
     model.to(device).eval()
     yolo_path = yolo_weights or DEFAULT_YOLO_WEIGHTS
     detector = YOLO(yolo_path)
+    if isinstance(device, str) and device.startswith("cuda"):
+        detector.to(device)
     return model, detector
+
+
+def reload_pose_models(
+    cfg,
+    weights: str,
+    device: str,
+    model,
+    detector,
+    yolo_weights: str | None = None,
+):
+    """Drop and reload models after a CUDA error poisons the device context."""
+    del model, detector
+    safe_cuda_cleanup(device)
+    return load_pose_models(cfg, weights, device, yolo_weights=yolo_weights)
 
 
 # ─────────────────────── Main loop ───────────────────────
@@ -636,6 +796,8 @@ def _collect_windows_batch(buf, eof, reader, args):
 def process_video(model, detector, device, cfg, args):
     image_id = 0
     reencode_elapsed = 0.0
+    no_video = getattr(args, "no_video", False)
+    args.num_workers = resolve_num_workers(args)
     reader = VideoPrefetcher(args.video_in, args.prefetch_frames)
     cap_probe = cv2.VideoCapture(args.video_in)
     if not cap_probe.isOpened():
@@ -643,6 +805,7 @@ def process_video(model, detector, device, cfg, args):
 
     fps = 30.0
     raw_out = args.video_out
+    out = None
     try:
         fps = cap_probe.get(cv2.CAP_PROP_FPS) or fps
         W_img = int(cap_probe.get(cv2.CAP_PROP_FRAME_WIDTH))
@@ -652,23 +815,45 @@ def process_video(model, detector, device, cfg, args):
     finally:
         cap_probe.release()
 
-    try:
-        final_out = args.video_out
-        if _needs_browser_compatible_mp4(final_out):
-            fd, raw_out = tempfile.mkstemp(suffix=".mp4", prefix="tarvitpose_")
-            os.close(fd)
+    total_frames = probe_video_frame_count(args.video_in)
+    progress = VideoProgressLogger(
+        enabled=not getattr(args, "no_progress", False),
+        interval_s=getattr(args, "progress_interval", 10.0),
+        prefix=getattr(args, "progress_prefix", ""),
+        total_frames=total_frames,
+    )
+    if progress.enabled:
+        name = os.path.basename(args.video_in)
+        if total_frames > 0:
+            print(
+                f"{progress.prefix}开始处理 {name}（约 {total_frames} 帧）",
+                flush=True,
+            )
         else:
-            raw_out = final_out
+            print(f"{progress.prefix}开始处理 {name}", flush=True)
 
-        out = make_writer(raw_out, fps, (W_img, H_img))
+    try:
+        if not no_video:
+            final_out = args.video_out
+            if _needs_browser_compatible_mp4(final_out):
+                fd, raw_out = tempfile.mkstemp(suffix=".mp4", prefix="tarvitpose_")
+                os.close(fd)
+            else:
+                raw_out = final_out
+            out = make_writer(raw_out, fps, (W_img, H_img))
 
         annotations = []
         image_id = 0
         ann_id = 0
         buf: list[np.ndarray] = []
-        preprocess_pool = None
+        preprocess_pool = make_preprocess_pool(
+            args.num_workers, cfg.MODEL.IMAGE_SIZE,
+        )
         eof = False
-        prepare_executor = ThreadPoolExecutor(max_workers=1) if not args.no_pipeline else None
+        prepare_executor = (
+            ThreadPoolExecutor(max_workers=2)
+            if not args.no_pipeline else None
+        )
 
         try:
             buf, eof, windows, n_batch = _collect_windows_batch(
@@ -683,7 +868,7 @@ def process_video(model, detector, device, cfg, args):
                     else:
                         prepared = prepare_windows_batch(
                             windows, detector, cfg, args,
-                            preprocess_pool, W_img, H_img,
+                            preprocess_pool, W_img, H_img, device,
                         )
                     preprocess_pool = prepared["preprocess_pool"]
 
@@ -695,7 +880,7 @@ def process_video(model, detector, device, cfg, args):
                         pending_prepare = prepare_executor.submit(
                             prepare_windows_batch,
                             windows, detector, cfg, args,
-                            preprocess_pool, W_img, H_img,
+                            preprocess_pool, W_img, H_img, device,
                         )
                     else:
                         pending_prepare = None
@@ -704,12 +889,14 @@ def process_video(model, detector, device, cfg, args):
                         prepared, model, device, args,
                         annotations, image_id, ann_id, out,
                     )
+                    progress.update(image_id)
                 else:
                     ann_id, image_id, preprocess_pool = process_windows_batch(
                         windows, model, detector, cfg, args, device,
                         preprocess_pool, W_img, H_img,
                         annotations, image_id, ann_id, out,
                     )
+                    progress.update(image_id)
                     buf = buf[n_batch * args.step:]
                     buf, eof, windows, n_batch = _collect_windows_batch(
                         buf, eof, reader, args
@@ -719,7 +906,9 @@ def process_video(model, detector, device, cfg, args):
             if prepare_executor is not None:
                 prepare_executor.shutdown(wait=False)
             if preprocess_pool is not None:
-                preprocess_pool.shutdown()
+                preprocess_pool.shutdown(wait=True)
+
+        progress.update(image_id, force=True)
 
         coco_dict = {
             "info": {"description": "Poseidon predictions"},
@@ -747,18 +936,26 @@ def process_video(model, detector, device, cfg, args):
         print(f"✔ COCO file saved to {args.coco_json}")
         
     finally:
-        if 'out' in locals():
+        if out is not None:
             out.release()
             if _needs_browser_compatible_mp4(args.video_out) and raw_out != args.video_out:
                 print("→ Re-encoding video to H.264 for Cursor playback …")
                 t_reencode = time.perf_counter()
-                finalize_video_for_playback(raw_out, args.video_out)
+                try:
+                    if isinstance(device, str) and device.startswith("cuda"):
+                        safe_cuda_cleanup(device)
+                    finalize_video_for_playback(raw_out, args.video_out)
+                except Exception as exc:
+                    print(
+                        f"⚠ H.264 re-encode failed ({exc}); "
+                        "keeping OpenCV mp4v output …"
+                    )
+                    if os.path.exists(raw_out):
+                        shutil.move(raw_out, args.video_out)
                 reencode_elapsed = time.perf_counter() - t_reencode
-            else:
-                reencode_elapsed = 0.0
-        # cv2.destroyAllWindows()
 
-    print(f"✔ Finished writing annotated video to “{args.video_out}”")
+    if not no_video:
+        print(f"✔ Finished writing annotated video to “{args.video_out}”")
     return {
         "frames": image_id,
         "reencode_seconds": reencode_elapsed,
@@ -773,14 +970,20 @@ def main():
     set_seed(cfg.SEED)
     
     # based on the args output create the output directory
-    os.makedirs(os.path.dirname(args.video_out), exist_ok=True)
+    if not args.no_video:
+        os.makedirs(os.path.dirname(args.video_out), exist_ok=True)
     os.makedirs(os.path.dirname(args.coco_json), exist_ok=True)
 
     device = resolve_device(args.gpu)
+    args.num_workers = resolve_num_workers(args)
     print("→ Using device:", device)
     if not args.no_pipeline:
         print("→ Pipeline overlap: on (prefetch + async batch prep)")
-    print(f"→ frame_batch_size={args.frame_batch_size}, prefetch_frames={args.prefetch_frames}")
+    print(
+        f"→ frame_batch_size={args.frame_batch_size}, "
+        f"prefetch_frames={args.prefetch_frames}, "
+        f"load_workers={args.num_workers}"
+    )
     
     t_load = time.perf_counter()
     model, detector = load_pose_models(cfg, args.weights, device)
